@@ -1,0 +1,19 @@
+# Modelos TTS (Kokoro/Piper, cientos de MB) — NUNCA versionar
+models/
+
+# Entornos virtuales
+.venv*/
+
+# Bytecode / caché Python
+__pycache__/
+*.pyc
+
+# Caché en disco (checkpoints de lectura, etc.)
+.cache/
+
+# Audio generado
+*.mp3
+*.wav
+
+# Secretos / config local
+.env

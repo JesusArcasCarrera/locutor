@@ -1,0 +1,26 @@
+# Dependencias de locutor — derivadas de los imports reales de los .py
+# (no de un `pip freeze`). Solo lo que se importa de verdad.
+
+# --- Núcleo (siempre) ---
+numpy                 # synth.py, hablar.py, leer.py, tts_daemon.py
+soundfile             # leer.py, tts_daemon.py  (escritura/lectura WAV)
+num2words             # normaliza.py            (5 -> "cinco", 2026 -> "dos mil...")
+pypdf                 # leer.py                 (extracción de texto de PDF)
+sounddevice           # hablar.py               (fallback de reproducción one-shot)
+
+# --- Motor Piper (CPU, ligero; engine por defecto) ---
+piper-tts             # synth.py: from piper import PiperVoice
+
+# --- Motor Kokoro (GPU, onnx) ---
+kokoro-onnx           # synth.py: from kokoro_onnx import Kokoro
+onnxruntime-gpu       # runtime CUDA para Kokoro (usa `onnxruntime` si solo CPU)
+
+# --- Motores de clonación (pesados, GPU; solo si usas engine xtts/f5) ---
+# Viven mejor en venvs propios (chocan de cuDNN entre sí). El proyecto de
+# clonación de voz (f5) es aparte; descoméntalos solo si los usas aquí.
+# TTS                 # synth.py XttsSynth: from TTS.api import TTS  (Coqui XTTS-v2)
+# torch               # requerido por XTTS
+# f5-tts              # synth.py F5Synth: from f5_tts.api import F5TTS
+
+# Binarios externos (no pip): ffmpeg, ffprobe (leer.py / clonación),
+# y un reproductor: paplay | pw-play | aplay | ffplay.

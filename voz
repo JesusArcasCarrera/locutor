@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Control único de voz: TTS (daemon Kokoro/Piper) + STT (dictado).
+set -euo pipefail
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+SC="systemctl --user"
+JR="journalctl --user"
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/dictado/voz.env"
+
+vram() { nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader 2>/dev/null || echo "sin nvidia-smi"; }
+
+usage() {
+cat <<'EOF'
+voz — control de voz (TTS + STT)
+
+  voz say [texto]            locuta texto / stdin / mi última respuesta
+  voz leer <doc> [out.mp3]   narra un PDF/TXT a MP3 (reanudable, motor/voz actual)
+                             --pages 12-15  solo esas páginas  ·  --play  léelo en directo
+  voz on | off               arranca / apaga el daemon TTS (off LIBERA memoria)
+  voz status                 resumen: TTS, STT, motor/voz y VRAM
+
+  voz engine kokoro [voz]    cambia a Kokoro (GPU)   ej: voz engine kokoro ef_dora
+  voz engine piper  [voz]    cambia a Piper  (CPU)   ej: voz engine piper es_ES-sharvard-medium
+  voz engine xtts            cambia a la voz clonada (XTTS-v2, GPU)
+  voz engine f5              cambia a la voz clonada (F5-Spanish, máxima fidelidad)
+  voz voices                 lista voces disponibles (Kokoro + Piper)
+
+  (clone / cosecha / revisar viven ahora en el proyecto f5, separado de locutor)
+
+  voz set <CLAVE> <VALOR>    ajusta un parámetro y reinicia  (ej: voz set HABLAR_F5_SPEED 0.85)
+  voz voice                  lista los perfiles de voz clonada (F5) y muestra el activo
+  voz voice <perfil>         cambia de voz clonada (ej: voz voice abby | voz voice chechu)
+
+  voz tts start|stop|restart|status|logs
+  voz stt start|stop|restart|status|logs    (servicio de dictado)
+EOF
+}
+
+# Lee una clave del config (HABLAR_ENGINE, HABLAR_PIPER_VOICE, HABLAR_VOICE)
+cfg_get() { grep -E "^$1=" "$CFG" 2>/dev/null | tail -1 | cut -d= -f2-; }
+# Escribe/actualiza una clave en el config
+cfg_set() {
+  mkdir -p "$(dirname "$CFG")"; touch "$CFG"
+  if grep -qE "^$1=" "$CFG"; then sed -i "s|^$1=.*|$1=$2|" "$CFG"
+  else echo "$1=$2" >> "$CFG"; fi
+}
+
+cmd="${1:-status}"; shift || true
+
+case "$cmd" in
+  say) "$HERE/hablar.sh" "$@" ;;
+
+  leer) "$HERE/leer.sh" "$@" ;;
+
+  on|start) $SC start tts-daemon.service && echo "TTS daemon arrancado." ;;
+  off|stop) $SC stop  tts-daemon.service && echo "TTS daemon parado (memoria liberada)." ;;
+  restart)  $SC restart tts-daemon.service && echo "TTS daemon reiniciado." ;;
+
+  engine)
+    eng="${1:-}"; voz_arg="${2:-}"
+    case "$eng" in
+      kokoro) cfg_set HABLAR_ENGINE kokoro; [ -n "$voz_arg" ] && cfg_set HABLAR_VOICE "$voz_arg" ;;
+      piper)  cfg_set HABLAR_ENGINE piper;  [ -n "$voz_arg" ] && cfg_set HABLAR_PIPER_VOICE "$voz_arg" ;;
+      xtts)   cfg_set HABLAR_ENGINE xtts;   [ -n "$voz_arg" ] && cfg_set HABLAR_XTTS_NAME "$voz_arg" ;;
+      f5)     cfg_set HABLAR_ENGINE f5 ;;
+      *) echo "uso: voz engine {kokoro|piper|xtts|f5} [voz]"; exit 1 ;;
+    esac
+    echo "Motor -> $eng${voz_arg:+ ($voz_arg)}. Reiniciando daemon..."
+    $SC restart tts-daemon.service 2>/dev/null || echo "(daemon no activo; se aplicará al arrancar)"
+    ;;
+
+  clone|cosecha|revisar)
+    # Estos subcomandos (clonación de voz, cosecha y revisión de clips) viven ahora
+    # en el proyecto 'f5' (privado), separado de locutor. Aquí solo queda el aviso.
+    cat >&2 <<EOF
+'voz $cmd' vive ahora en el proyecto f5 (clonación de voz, privado), no en locutor.
+locutor cubre TTS local (Piper/Kokoro), lectura de documentos y el dispatcher 'voz'.
+Para clonar/cosechar/revisar voces, usa el proyecto f5.
+EOF
+    exit 1
+    ;;
+
+  voice)
+    name="${1:-}"; base="$HERE/models/f5voices"
+    if [ -z "$name" ]; then
+      echo "voces F5 disponibles: $(ls "$base" 2>/dev/null | paste -sd' ' -)"
+      echo "activa: $(basename "$(dirname "$(cfg_get HABLAR_F5_REF)")")"
+      exit 0
+    fi
+    d="$base/$name"
+    [ -f "$d/ref.wav" ] || { echo "no existe la voz '$name' (mira: voz voice)"; exit 1; }
+    cfg_set HABLAR_ENGINE f5
+    cfg_set HABLAR_F5_REF "$d/ref.wav"
+    cfg_set HABLAR_F5_REFTEXT "$d/ref.txt"
+    # checkpoint propio del perfil (fine-tune) si existe; si no, el base F5-Spanish
+    SP_CKPT=/home/jesus/.cache/huggingface/hub/models--jpgallegoar--F5-Spanish/snapshots/4765c14ffd01075479c2fde8615831acc0adca9a/model_1200000.safetensors
+    SP_VOCAB=/home/jesus/.cache/huggingface/hub/models--jpgallegoar--F5-Spanish/snapshots/4765c14ffd01075479c2fde8615831acc0adca9a/vocab.txt
+    if [ -f "$d/model.safetensors" ]; then
+      cfg_set HABLAR_F5_CKPT "$d/model.safetensors"; cfg_set HABLAR_F5_VOCAB "$d/vocab.txt"
+      echo "voz F5 -> $name (fine-tuneada). Reiniciando daemon..."
+    else
+      cfg_set HABLAR_F5_CKPT "$SP_CKPT"; cfg_set HABLAR_F5_VOCAB "$SP_VOCAB"
+      echo "voz F5 -> $name (zero-shot, modelo base). Reiniciando daemon..."
+    fi
+    $SC restart tts-daemon.service 2>/dev/null || echo "(daemon no activo)"
+    ;;
+
+  set)
+    k="${1:-}"; v="${2:-}"
+    [ -z "$k" ] || [ -z "$v" ] && { echo "uso: voz set <CLAVE> <VALOR>   ej: voz set HABLAR_F5_SPEED 0.85"; exit 1; }
+    cfg_set "$k" "$v"; echo "$k=$v"
+    $SC restart tts-daemon.service 2>/dev/null && echo "daemon reiniciado." || echo "(daemon no activo)"
+    ;;
+
+  voices)
+    echo "Kokoro (GPU): ef_dora  em_alex  em_santa"
+    echo "Piper  (CPU): $(ls "$HERE"/models/piper/*.onnx 2>/dev/null | xargs -r -n1 basename | sed 's/\.onnx$//' | paste -sd'  ' -)"
+    echo "  (más voces Piper: .venv/bin/python -m piper.download_voices <nombre> --download-dir models/piper)"
+    ;;
+
+  tts)
+    sub="${1:-status}"; shift || true
+    case "$sub" in
+      start)   $SC start tts-daemon.service ;;
+      stop)    $SC stop tts-daemon.service && echo "memoria liberada." ;;
+      restart) $SC restart tts-daemon.service ;;
+      status)  $SC --no-pager status tts-daemon.service || true ;;
+      logs)    $JR -u tts-daemon.service -f ;;
+      *) echo "voz tts {start|stop|restart|status|logs}"; exit 1 ;;
+    esac ;;
+
+  stt)
+    sub="${1:-status}"; shift || true
+    case "$sub" in
+      start)   $SC start dictado.service ;;
+      stop)    $SC stop dictado.service ;;
+      restart) $SC restart dictado.service ;;
+      status)  $SC --no-pager status dictado.service || true ;;
+      logs)    $JR -u dictado.service -f ;;
+      *) echo "voz stt {start|stop|restart|status|logs}"; exit 1 ;;
+    esac ;;
+
+  status)
+    eng="$(cfg_get HABLAR_ENGINE)"; eng="${eng:-piper}"
+    if [ "$eng" = "piper" ]; then voz_now="$(cfg_get HABLAR_PIPER_VOICE)"; else voz_now="$(cfg_get HABLAR_VOICE)"; fi
+    echo "── VOZ ──────────────────────────────"
+    printf "TTS daemon : %s  (motor: %s · voz: %s)\n" "$($SC is-active tts-daemon.service 2>/dev/null || echo inactivo)" "$eng" "${voz_now:-?}"
+    printf "STT dictado: %s\n" "$($SC is-active dictado.service 2>/dev/null || echo inactivo)"
+    printf "VRAM       : %s\n" "$(vram)"
+    ;;
+
+  -h|--help|help) usage ;;
+  *) echo "comando desconocido: $cmd"; echo; usage; exit 1 ;;
+esac

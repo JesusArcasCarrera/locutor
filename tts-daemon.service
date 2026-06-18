@@ -1,0 +1,15 @@
+[Unit]
+Description=Daemon TTS (voz de Claude; motor Piper/Kokoro segun voz.env)
+After=graphical-session.target
+PartOf=graphical-session.target
+# No limitar reinicios (reconfiguraciones rápidas con `voz set` no deben bloquear el arranque)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/Code/linux/locutor/run-tts-daemon.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
