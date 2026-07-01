@@ -1,26 +1,47 @@
 #!/usr/bin/env python3
-"""Daemon TTS: Kokoro residente en GPU + socket UNIX.
+"""Daemon TTS: motor residente (Kokoro/Piper/XTTS/F5) + socket UNIX de control.
 
-Carga el modelo una vez y locuta el texto que reciba por el socket, al instante.
-Barge-in: un texto nuevo interrumpe el que se está locutando.
-Protocolo: el cliente abre el socket, manda UTF-8 y cierra. Línea "PING" -> "OK".
+Carga el modelo una vez y locuta el texto que reciba, al instante. Además de
+locutar, es un **servicio de lectura** con cola de frases, transporte
+(pausa/reanuda/stop/siguiente/anterior/velocidad) y eventos de progreso para que
+un cliente (Foliate, luna...) resalte la frase que suena.
+
+Protocolo del socket (UNIX stream). Una conexión puede ser:
+
+  · Texto crudo (compat): el cliente manda UTF-8 y cierra -> se locuta ya.
+  · "PING\\n" -> "OK\\n".
+  · JSON por líneas (una orden por línea, framing por '\\n'):
+      {"cmd":"speak","items":[{"id":"c1","text":"..."}],"mode":"replace|enqueue"}
+      {"cmd":"speak","text":"..."}          # atajo de una sola frase
+      {"cmd":"pause"} {"cmd":"resume"} {"cmd":"stop"}
+      {"cmd":"next"} {"cmd":"prev"}         # saltar/rebobinar una frase
+      {"cmd":"speed","value":1.2}           # aplica a las frases siguientes
+      {"cmd":"status"}                      # devuelve estado actual
+      {"cmd":"subscribe"}                   # la conexión pasa a recibir eventos
+    Respuestas y eventos van como líneas JSON:
+      {"ok":true}  {"error":"..."}
+      {"event":"speaking","id":"c1","index":3,"total":10}
+      {"event":"state","state":"playing|paused|idle"}
+      {"event":"done"}
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
 import threading
-import queue
 import sys
 
 import numpy as np
 import soundfile as sf
 
-# Reproductor externo (más robusto que sounddevice: sin underruns por el GIL)
+# Reproductor externo (más robusto que sounddevice: sin underruns por el GIL).
+# Debe ser pausable con SIGSTOP/SIGCONT (todos estos lo son).
 _PLAYER = next((p for p in ("paplay", "pw-play", "aplay", "ffplay") if shutil.which(p)), None)
 
 
@@ -33,8 +54,6 @@ SOCK = os.environ.get(
     "HABLAR_SOCK",
     os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "hablar.sock"),
 )
-# Silencio artificial entre trozos: 0 por defecto (F5 ya pausa de forma natural).
-# Subir solo si quieres pausas extra; valores altos suenan a corte incómodo.
 LEAD_MS = int(os.environ.get("HABLAR_LEAD_MS", "250"))         # silencio inicial (no comerse el arranque)
 GAP_SENT = int(os.environ.get("HABLAR_GAP_SENT_MS", "0"))      # pausa tras . ! ?
 GAP_COMMA = int(os.environ.get("HABLAR_GAP_COMMA_MS", "0"))    # pausa tras , ; :
@@ -72,8 +91,7 @@ def split_sentences(text: str) -> list[str]:
 
 
 def chunk_for_tts(text: str, max_chars: int = 220) -> list[str]:
-    """Trozos manejables para F5: por frase, y si una frase es larga, por comas.
-    Evita que F5 estime mal la duración y se coma palabras en textos largos."""
+    """Trozos manejables para F5: por frase, y si una frase es larga, por comas."""
     out: list[str] = []
     for sent in split_sentences(text):
         if len(sent) <= max_chars:
@@ -92,28 +110,189 @@ def chunk_for_tts(text: str, max_chars: int = 220) -> list[str]:
     return out
 
 
-class Speaker:
-    """Worker único: locuta frase a frase; un texto nuevo cancela el actual."""
+# ---------------------------------------------------------------------------
+# Bus de eventos: reparte líneas JSON a los clientes suscritos.
+# ---------------------------------------------------------------------------
+class Client:
+    """Conexión con envío serializado (varios hilos escriben en el mismo socket)."""
 
-    def __init__(self, synth) -> None:  # noqa: ANN001
-        self.synth = synth
-        self.q: queue.Queue[str] = queue.Queue()
-        self.epoch = 0
+    def __init__(self, conn: socket.socket) -> None:
+        self.conn = conn
         self._lock = threading.Lock()
+
+    def send(self, obj: dict) -> bool:
+        line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._lock:
+            try:
+                self.conn.sendall(line)
+                return True
+            except OSError:
+                return False
+
+
+class EventHub:
+    def __init__(self) -> None:
+        self._subs: set[Client] = set()
+        self._lock = threading.Lock()
+
+    def add(self, c: Client) -> None:
+        with self._lock:
+            self._subs.add(c)
+
+    def remove(self, c: Client) -> None:
+        with self._lock:
+            self._subs.discard(c)
+
+    def emit(self, obj: dict) -> None:
+        with self._lock:
+            subs = list(self._subs)
+        for c in subs:
+            if not c.send(obj):
+                self.remove(c)
+
+
+# ---------------------------------------------------------------------------
+# Motor de reproducción: playlist con índice + transporte.
+# ---------------------------------------------------------------------------
+class Player:
+    """Locuta una lista de frases con id. Un `gen` (generación) se incrementa en
+    cualquier orden que deba abortar la reproducción en curso (replace/stop/
+    next/prev); pausa/reanuda NO tocan `gen` (paran el proceso con SIGSTOP)."""
+
+    def __init__(self, synth, hub: EventHub) -> None:  # noqa: ANN001
+        self.synth = synth
+        self.hub = hub
+        self.items: list[dict] = []     # [{id, text}]
+        self.index = 0
+        self.state = "idle"             # idle | playing | paused
+        self.speed: float | None = None
+        self.gen = 0
         self._proc: subprocess.Popen | None = None
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
         threading.Thread(target=self._loop, daemon=True).start()
 
-    def submit(self, text: str) -> None:
-        with self._lock:
-            self.epoch += 1            # invalida lo que se esté locutando
-            if self._proc and self._proc.poll() is None:
-                self._proc.terminate()  # barge-in: corta el reproductor actual
-        self.q.put((self.epoch, text))
+    # -- órdenes -----------------------------------------------------------
+    def speak_text(self, text: str, mode: str = "replace") -> int:
+        """Expande texto suelto en frases (según el motor) con ids automáticos y
+        lo carga. Para `voz say` y el atajo {"cmd":"speak","text":...}."""
+        units = self._synth_units(text)
+        items = [{"id": f"auto{i}", "text": u} for i, u in enumerate(units)]
+        self.load(items, mode=mode)
+        return len(items)
 
-    def _play(self, samples, sr, lead_ms: int = 0) -> None:  # noqa: ANN001
-        # Escribe a WAV temporal y reproduce con un proceso externo (robusto, sin underruns).
+    def load(self, items: list[dict], mode: str = "replace") -> None:
+        with self._lock:
+            if mode == "enqueue" and self.items and self.state != "idle":
+                self.items.extend(items)
+            else:
+                self.gen += 1
+                self._kill_proc()
+                self.items = list(items)
+                self.index = 0
+            if self.items:
+                self.state = "playing"
+        self._wake.set()
+        self._emit_state()
+
+    def pause(self) -> None:
+        with self._lock:
+            if self.state != "playing":
+                return
+            self.state = "paused"
+            if self._proc and self._proc.poll() is None:
+                try:
+                    self._proc.send_signal(signal.SIGSTOP)
+                except OSError:
+                    pass
+        self._emit_state()
+
+    def resume(self) -> None:
+        with self._lock:
+            if self.state != "paused":
+                return
+            self.state = "playing"
+            if self._proc and self._proc.poll() is None:
+                try:
+                    self._proc.send_signal(signal.SIGCONT)
+                except OSError:
+                    pass
+        self._wake.set()
+        self._emit_state()
+
+    def stop(self) -> None:
+        with self._lock:
+            self.gen += 1
+            self._resume_proc()   # si estaba STOPeado, hay que continuarlo para poder matarlo
+            self._kill_proc()
+            self.items = []
+            self.index = 0
+            self.state = "idle"
+        self._emit_state()
+
+    def skip(self, delta: int) -> None:
+        with self._lock:
+            if not self.items:
+                return
+            self.gen += 1
+            new_index = self.index + delta
+            self.index = max(0, min(new_index, len(self.items)))
+            self._resume_proc()
+            self._kill_proc()
+            self.state = "playing" if self.index < len(self.items) else "idle"
+        self._wake.set()
+        self._emit_state()
+
+    def set_speed(self, value: float) -> None:
+        with self._lock:
+            self.speed = value if value and value > 0 else None
+
+    def status(self) -> dict:
+        with self._lock:
+            cur = self.items[self.index] if 0 <= self.index < len(self.items) else None
+            return {
+                "ok": True,
+                "state": self.state,
+                "index": self.index,
+                "total": len(self.items),
+                "id": cur["id"] if cur else None,
+                "speed": self.speed,
+                "engine": self.synth.name,
+            }
+
+    # -- internos ----------------------------------------------------------
+    def _kill_proc(self) -> None:
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except OSError:
+                pass
+
+    def _resume_proc(self) -> None:
+        """Continúa un proceso STOPeado para que terminate() surta efecto."""
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.send_signal(signal.SIGCONT)
+            except OSError:
+                pass
+
+    def _emit_state(self) -> None:
+        self.hub.emit({"event": "state", "state": self.state})
+
+    def _synth_units(self, text: str) -> list[str]:
+        # XTTS/F5 mantienen prosodia repartiendo internamente; no los troceamos
+        # (salvo F5 muy largo). Piper/Kokoro sí por frase.
+        if self.synth.name == "xtts":
+            return [text]
+        if self.synth.name == "f5":
+            return chunk_for_tts(text) if len(text) > F5_CHUNK_OVER else [text]
+        return split_sentences(text) or [text]
+
+    def _play(self, samples, sr, lead_ms: int = 0) -> bool:  # noqa: ANN001
+        """Reproduce un WAV con proceso externo. True si terminó natural, False si
+        se abortó (terminate)."""
         samples = np.asarray(samples, dtype=np.float32)
-        if lead_ms:  # colchón de silencio: evita que el reproductor se coma el inicio
+        if lead_ms:
             samples = np.concatenate([np.zeros(int(sr * lead_ms / 1000), dtype=np.float32), samples])
         fd, path = tempfile.mkstemp(suffix=".wav", prefix="hablar_")
         os.close(fd)
@@ -121,7 +300,12 @@ class Speaker:
         try:
             with self._lock:
                 self._proc = subprocess.Popen(_play_cmd(path))
-            self._proc.wait()
+                proc = self._proc
+            rc = proc.wait()
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+            return rc == 0
         finally:
             try:
                 os.unlink(path)
@@ -130,35 +314,181 @@ class Speaker:
 
     def _loop(self) -> None:
         while True:
-            my_epoch, text = self.q.get()
-            # XTTS/F5 reparten el texto internamente y mantienen la prosodia:
-            # generarlo entero evita los cortes entre frases. Piper/Kokoro sí se trocean.
-            if self.synth.name == "xtts":
-                units = [text]                       # XTTS reparte internamente
-            elif self.synth.name == "f5":
-                # texto normal: una sola pasada (natural). Solo troceamos lo muy largo.
-                units = chunk_for_tts(text) if len(text) > F5_CHUNK_OVER else [text]
-            else:
-                units = split_sentences(text)
-            for idx, sent in enumerate(units):
-                if my_epoch != self.epoch:   # llegó algo más nuevo
-                    break
-                try:
-                    samples, sr = self.synth.synth(sent)
-                except Exception as exc:
-                    log(f"error síntesis: {exc}")
+            self._wake.wait()
+            with self._lock:
+                if self.state == "paused":
+                    self._wake.clear()
                     continue
-                if my_epoch != self.epoch:
+                if not self.items or self.index >= len(self.items):
+                    if self.items and self.index >= len(self.items):
+                        self.items = []
+                        self.index = 0
+                        self.state = "idle"
+                        self.hub.emit({"event": "done"})
+                        self._emit_state()
+                    self._wake.clear()
+                    continue
+                my_gen = self.gen
+                i = self.index
+                item = self.items[i]
+                speed = self.speed
+
+            # Síntesis (puede tardar; sin lock para no bloquear controles).
+            try:
+                samples, sr = self.synth.synth(item["text"], speed)
+            except Exception as exc:
+                log(f"error síntesis id={item.get('id')}: {exc}")
+                with self._lock:
+                    if my_gen == self.gen:
+                        self.index += 1
+                continue
+
+            with self._lock:
+                if my_gen != self.gen:
+                    continue   # llegó una orden que cambió el rumbo
+            self.hub.emit({"event": "speaking", "id": item["id"], "index": i, "total": len(self.items)})
+
+            # pausa según puntuación final del trozo
+            end = item["text"].rstrip()[-1:] if item["text"].rstrip() else ""
+            gap_ms = GAP_SENT if end in ".!?…" else (GAP_COMMA if end in ",;:" else 40)
+            if gap_ms:
+                samples = np.concatenate(
+                    [np.asarray(samples, dtype=np.float32), np.zeros(int(sr * gap_ms / 1000), dtype=np.float32)]
+                )
+
+            finished = self._play(samples, sr, lead_ms=LEAD_MS if i == 0 else 0)
+
+            with self._lock:
+                if my_gen != self.gen:
+                    continue   # stop/next/prev/replace ya ajustó index
+                if finished:
+                    self.index += 1
+                # si no terminó pero gen no cambió, se repite el mismo trozo
+
+
+# ---------------------------------------------------------------------------
+# Manejo de conexiones
+# ---------------------------------------------------------------------------
+def _norm_items(msg: dict) -> list[dict]:
+    items = msg.get("items")
+    if items is None:
+        t = msg.get("text", "")
+        items = [{"id": "raw", "text": t}] if t else []
+    out = []
+    for k, it in enumerate(items):
+        text = clean_markdown(str(it.get("text", "")))
+        if text:
+            out.append({"id": str(it.get("id", k)), "text": text})
+    return out
+
+
+def handle_command(client: Client, player: Player, hub: EventHub, line: bytes) -> None:
+    try:
+        msg = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        client.send({"error": "json inválido"})
+        return
+    cmd = msg.get("cmd")
+    if cmd == "speak":
+        mode = msg.get("mode", "replace")
+        if msg.get("items") is None:
+            # atajo {"cmd":"speak","text":...}: expande en frases internamente
+            text = clean_markdown(str(msg.get("text", "")))
+            if not text:
+                client.send({"error": "nada que locutar"})
+                return
+            total = player.speak_text(text, mode=mode)
+        else:
+            # el cliente controla la granularidad (una frase = una unidad resaltable)
+            items = _norm_items(msg)
+            if not items:
+                client.send({"error": "nada que locutar"})
+                return
+            player.load(items, mode=mode)
+            total = len(items)
+        log(f"speak {total} frases (mode={mode})")
+        client.send({"ok": True, "total": total})
+    elif cmd == "pause":
+        player.pause(); client.send({"ok": True})
+    elif cmd == "resume":
+        player.resume(); client.send({"ok": True})
+    elif cmd == "stop":
+        player.stop(); client.send({"ok": True})
+    elif cmd == "next":
+        player.skip(1); client.send({"ok": True})
+    elif cmd == "prev":
+        player.skip(-1); client.send({"ok": True})
+    elif cmd == "speed":
+        try:
+            player.set_speed(float(msg.get("value", 1.0)))
+            client.send({"ok": True})
+        except (TypeError, ValueError):
+            client.send({"error": "value inválido"})
+    elif cmd == "status":
+        client.send(player.status())
+    elif cmd == "subscribe":
+        hub.add(client)
+        client.send(player.status())
+    elif cmd in ("ping", "PING"):
+        client.send({"ok": True})
+    else:
+        client.send({"error": f"cmd desconocido: {cmd!r}"})
+
+
+def handle_conn(conn: socket.socket, player: Player, hub: EventHub) -> None:
+    client = Client(conn)
+    try:
+        first = conn.recv(65536)
+    except OSError:
+        conn.close()
+        return
+    if not first:
+        conn.close()
+        return
+
+    lead = first.lstrip()[:1]
+    if lead == b"{":
+        # Modo JSON: órdenes por línea; la conexión puede quedar viva (subscribe).
+        buf = first
+        try:
+            while True:
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    if raw.strip():
+                        handle_command(client, player, hub, raw)
+                more = conn.recv(65536)
+                if not more:
                     break
-                # pausa según la puntuación final del trozo (descanso en . , : ;)
-                end = sent.rstrip()[-1:] if sent.rstrip() else ""
-                gap_ms = GAP_SENT if end in ".!?…" else (GAP_COMMA if end in ",;:" else 40)
-                if gap_ms:
-                    samples = np.concatenate(
-                        [np.asarray(samples, dtype=np.float32), np.zeros(int(sr * gap_ms / 1000), dtype=np.float32)]
-                    )
-                # colchón de silencio solo al primer trozo (evita comerse el inicio)
-                self._play(samples, sr, lead_ms=LEAD_MS if idx == 0 else 0)
+                buf += more
+            if buf.strip():
+                handle_command(client, player, hub, buf)
+        except OSError:
+            pass
+        finally:
+            hub.remove(client)
+            conn.close()
+        return
+
+    if first.strip() == b"PING":
+        client.send({"ok": True})
+        conn.close()
+        return
+
+    # Modo compat: texto crudo hasta EOF -> locutar ya.
+    data = first
+    try:
+        while True:
+            more = conn.recv(65536)
+            if not more:
+                break
+            data += more
+    except OSError:
+        pass
+    text = clean_markdown(data.decode("utf-8", "replace"))
+    if text:
+        log(f"locutando {len(text)} chars (texto crudo)")
+        player.speak_text(text, mode="replace")
+    conn.close()
 
 
 def main() -> None:
@@ -167,30 +497,21 @@ def main() -> None:
     synth = make_synth()
     log(f"motor {synth.name} · voz {synth.voice_name}")
     synth.synth("listo")  # calienta el modelo
-    speaker = Speaker(synth)
+    hub = EventHub()
+    player = Player(synth, hub)
 
     if os.path.exists(SOCK):
         os.unlink(SOCK)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(SOCK)
     os.chmod(SOCK, 0o600)
-    srv.listen(8)
+    srv.listen(16)
     log(f"escuchando en {SOCK}")
 
     try:
         while True:
             conn, _ = srv.accept()
-            with conn:
-                data = b""
-                while chunk := conn.recv(65536):
-                    data += chunk
-                msg = data.decode("utf-8", "replace")
-                if msg.strip() == "PING":
-                    continue
-                text = clean_markdown(msg)
-                if text:
-                    log(f"locutando {len(text)} chars")
-                    speaker.submit(text)
+            threading.Thread(target=handle_conn, args=(conn, player, hub), daemon=True).start()
     finally:
         srv.close()
         if os.path.exists(SOCK):

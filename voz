@@ -18,6 +18,16 @@ voz — control de voz (TTS + STT)
   voz on | off               arranca / apaga el daemon TTS (off LIBERA memoria)
   voz status                 resumen: TTS, STT, motor/voz y VRAM
 
+  Lector (transporte sobre el daemon, para leer libros/documentos):
+  voz read <fich|->          trocea por frases y las lee con ids (cola)
+  voz speak "texto"          locuta una frase ya
+  voz pause | resume         pausa / reanuda (mitad de frase incluida)
+  voz next | prev            salta / rebobina una frase
+  voz speed <factor>         velocidad de las frases siguientes (ej 1.2)
+  voz ctl stop               detiene la lectura y vacía la cola
+  voz ctl status             estado del lector (frase actual, total, motor)
+  voz events                 imprime los eventos del daemon (frase actual…)
+
   voz engine kokoro [voz]    cambia a Kokoro (GPU)   ej: voz engine kokoro ef_dora
   voz engine piper  [voz]    cambia a Piper  (CPU)   ej: voz engine piper es_ES-sharvard-medium
   voz engine xtts            cambia a la voz clonada (XTTS-v2, GPU)
@@ -50,6 +60,17 @@ case "$cmd" in
   say) "$HERE/hablar.sh" "$@" ;;
 
   leer) "$HERE/leer.sh" "$@" ;;
+
+  # --- Control del lector (transporte sobre el daemon) ---
+  # `stop` ya significa "parar el daemon" (arriba), por eso el transporte va
+  # bajo `voz ctl <orden>` para no chocar.
+  ctl)    python3 "$HERE/vozctl.py" "$@" ;;
+  pause|resume|next|prev)
+          python3 "$HERE/vozctl.py" "$cmd" "$@" ;;
+  speed)  python3 "$HERE/vozctl.py" speed "$@" ;;
+  read)   python3 "$HERE/vozctl.py" read "$@" ;;
+  events) python3 "$HERE/vozctl.py" events ;;
+  speak)  python3 "$HERE/vozctl.py" speak "$@" ;;
 
   on|start) $SC start tts-daemon.service && echo "TTS daemon arrancado." ;;
   off|stop) $SC stop  tts-daemon.service && echo "TTS daemon parado (memoria liberada)." ;;

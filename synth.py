@@ -40,11 +40,17 @@ class PiperSynth:
         if spk is not None and spk != "":
             smap = (self.voice.config.speaker_id_map or {})
             speaker_id = smap.get(spk, smap.get(spk.upper())) if not spk.isdigit() else int(spk)
+        self._speaker_id = speaker_id
         # length_scale<1 acelera; 1/SPEED para que SPEED>1 sea más rápido
         self.cfg = SynthesisConfig(length_scale=1.0 / SPEED, speaker_id=speaker_id)
 
-    def synth(self, text: str):
-        chunks = list(self.voice.synthesize(text, self.cfg))
+    def synth(self, text: str, speed: float | None = None):
+        from piper.config import SynthesisConfig
+
+        cfg = self.cfg
+        if speed and speed > 0:
+            cfg = SynthesisConfig(length_scale=1.0 / speed, speaker_id=self._speaker_id)
+        chunks = list(self.voice.synthesize(text, cfg))
         if not chunks:
             return np.zeros(0, dtype=np.float32), 22050
         samples = np.concatenate([c.audio_float_array for c in chunks])
@@ -63,8 +69,8 @@ class KokoroSynth:
             os.path.join(MODEL_DIR, "voices-v1.0.bin"),
         )
 
-    def synth(self, text: str):
-        return self.model.create(text, voice=self.voice_name, speed=SPEED, lang=LANG)
+    def synth(self, text: str, speed: float | None = None):
+        return self.model.create(text, voice=self.voice_name, speed=speed or SPEED, lang=LANG)
 
 
 class XttsSynth:
@@ -96,7 +102,7 @@ class XttsSynth:
             gpt_cond_chunk_len=int(os.environ.get("HABLAR_XTTS_CHUNK", "6")),
         )
 
-    def synth(self, text: str):
+    def synth(self, text: str, speed: float | None = None):
         out = self.model.inference(
             text, self.lang, self.gpt_cond, self.spk_emb,
             temperature=float(os.environ.get("HABLAR_XTTS_TEMP", "0.65")),
@@ -104,7 +110,7 @@ class XttsSynth:
             repetition_penalty=float(os.environ.get("HABLAR_XTTS_REP", "5.0")),
             top_k=50,
             top_p=0.85,
-            speed=SPEED,
+            speed=speed or SPEED,
             enable_text_splitting=True,  # XTTS reparte el texto -> mejor prosodia
         )
         return np.asarray(out["wav"], dtype=np.float32), 24000
@@ -138,10 +144,10 @@ class F5Synth:
         self.seed = None if _seed < 0 else _seed
         self.model = F5TTS(model="F5TTS_Base", ckpt_file=ckpt, vocab_file=vocab)
 
-    def synth(self, text: str):
+    def synth(self, text: str, speed: float | None = None):
         wav, sr, _ = self.model.infer(
             ref_file=self.ref, ref_text=self.ref_text, gen_text=text,
-            nfe_step=self.nfe, speed=self.speed, cfg_strength=self.cfg,
+            nfe_step=self.nfe, speed=speed or self.speed, cfg_strength=self.cfg,
             sway_sampling_coef=self.sway, cross_fade_duration=self.xfade,
             seed=self.seed, show_info=lambda *a, **k: None,
         )
