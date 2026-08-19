@@ -9,7 +9,9 @@ CFG="${XDG_CONFIG_HOME:-$HOME/.config}/dictado/voz.env"
 [ -f "$CFG" ] && set -a && . "$CFG" && set +a
 
 [ "${HABLAR_ENGINE:-piper}" = "xtts" ] && PY="$HERE/.venv-xtts/bin/python"
-[ "${HABLAR_ENGINE:-piper}" = "f5" ]   && PY="$HERE/.venv-f5/bin/python"
+# el venv de F5 vive en el proyecto f5 (hermano), junto al resto del pipeline
+[ "${HABLAR_ENGINE:-piper}" = "f5" ]   && PY="${LOCUTOR_F5_PY:-$HERE/../f5/.venv-f5/bin/python}"
+[ -x "$PY" ] || { echo "falta el intérprete de '${HABLAR_ENGINE:-piper}': $PY" >&2; exit 1; }
 
 case "${HABLAR_ENGINE:-piper}" in xtts|f5) _skipnv=1;; *) _skipnv=0;; esac
 if [ "$_skipnv" = "0" ]; then

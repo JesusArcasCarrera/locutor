@@ -101,13 +101,15 @@ EOF
     ;;
 
   voice)
-    name="${1:-}"; base="$HERE/models/f5voices"
+    # los perfiles clonados viven en el proyecto f5 (privado), hermano de locutor
+    name="${1:-}"; base="${LOCUTOR_F5VOICES:-$HERE/../f5/models/f5voices}"
+    [ -d "$base" ] || { echo "no encuentro los perfiles F5 en '$base' (define LOCUTOR_F5VOICES)"; exit 1; }
     if [ -z "$name" ]; then
       echo "voces F5 disponibles: $(ls "$base" 2>/dev/null | paste -sd' ' -)"
       echo "activa: $(basename "$(dirname "$(cfg_get HABLAR_F5_REF)")")"
       exit 0
     fi
-    d="$base/$name"
+    d="$(cd "$base/$name" 2>/dev/null && pwd)" || d="$base/$name"   # ruta normalizada en voz.env
     [ -f "$d/ref.wav" ] || { echo "no existe la voz '$name' (mira: voz voice)"; exit 1; }
     cfg_set HABLAR_ENGINE f5
     cfg_set HABLAR_F5_REF "$d/ref.wav"

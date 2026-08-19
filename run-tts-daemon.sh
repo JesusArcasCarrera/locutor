@@ -10,7 +10,9 @@ CFG="${XDG_CONFIG_HOME:-$HOME/.config}/dictado/voz.env"
 
 # XTTS/F5 (torch) viven en venvs propios (cuDNN cu13) para no chocar con CTranslate2 (cu12).
 [ "${HABLAR_ENGINE:-piper}" = "xtts" ] && PY="$HERE/.venv-xtts/bin/python"
-[ "${HABLAR_ENGINE:-piper}" = "f5" ]   && PY="$HERE/.venv-f5/bin/python"
+# el venv de F5 vive en el proyecto f5 (hermano), junto al resto del pipeline
+[ "${HABLAR_ENGINE:-piper}" = "f5" ]   && PY="${LOCUTOR_F5_PY:-$HERE/../f5/.venv-f5/bin/python}"
+[ -x "$PY" ] || { echo "falta el intérprete de '${HABLAR_ENGINE:-piper}': $PY" >&2; exit 1; }
 
 # Kokoro (onnxruntime/CTranslate2) necesita las cuDNN/cuBLAS del pip nvidia.
 # Los motores torch (xtts/f5) traen las suyas: inyectarlas provoca VERSION_MISMATCH.

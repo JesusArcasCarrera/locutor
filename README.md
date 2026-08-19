@@ -35,20 +35,66 @@ todo con un único dispatcher: `voz`.
 
 ## Instalación
 
+Probado en Fedora y Debian/Ubuntu. Solo hace falta GPU si vas a usar Kokoro o
+los motores de clonación; **Piper funciona en CPU** y es el motor por defecto.
+
+### 1. Clonar
+
 ```bash
+mkdir -p ~/Code/linux && cd ~/Code/linux
 git clone <este-repo> locutor && cd locutor
-python -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
+```
+
+Puedes clonarlo donde quieras: el servicio se instala más abajo con la ruta real
+del clon.
+
+### 2. Dependencias del sistema
+
+```bash
+# Debian / Ubuntu
+sudo apt install -y ffmpeg python3-venv python3-dev
+
+# Fedora
+sudo dnf install -y ffmpeg-free python3-devel
+```
+
+`ffmpeg`/`ffprobe` concatenan el MP3 en `leer.py`. Para reproducir hace falta al
+menos uno de `paplay`, `pw-play`, `aplay` o `ffplay` (en un escritorio con
+PipeWire ya tienes `pw-play`).
+
+### 3. Entorno Python
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
 `requirements.txt` instala el núcleo + Piper + Kokoro. Los motores de clonación
-(XTTS/F5) están comentados: descoméntalos solo si los usas (van mejor en venvs
-propios `.venv-xtts` / `.venv-f5` por conflictos de cuDNN).
+(XTTS/F5) están comentados: descoméntalos solo si los usas, y mejor en venvs
+propios (`.venv-xtts`, y el de F5 vive en el proyecto `f5`) por conflictos de
+cuDNN.
 
-Binarios externos necesarios (no se instalan con pip):
+### 4. `voz` en el PATH
 
-- `ffmpeg` y `ffprobe` — concatenado a MP3 en `leer.py`.
-- Un reproductor de audio: `paplay`, `pw-play`, `aplay` o `ffplay`.
+```bash
+mkdir -p ~/.local/bin && ln -sf "$PWD/voz" ~/.local/bin/voz
+```
+
+### 5. Descargar al menos una voz
+
+Sin modelos no locuta nada — mira la sección siguiente. Lo mínimo para empezar
+en CPU es una voz Piper en español:
+
+```bash
+.venv/bin/python -m piper.download_voices es_ES-sharvard-medium --download-dir models/piper
+voz engine piper es_ES-sharvard-medium
+voz say "ya hablo"
+```
+
+### 6. Daemon (opcional)
+
+Solo merece la pena si usas Kokoro/GPU: mantiene el modelo cargado. Con Piper en
+CPU el arranque es barato y puedes saltarte este paso — ver
+[Daemon como servicio](#daemon-como-servicio-systemd---user).
 
 ## Descarga de modelos (no van en el repo)
 
@@ -113,14 +159,15 @@ Para tener el TTS siempre listo sin recargar el modelo en cada uso:
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp tts-daemon.service ~/.config/systemd/user/
+sed "s|^ExecStart=.*|ExecStart=$PWD/run-tts-daemon.sh|" tts-daemon.service \
+  > ~/.config/systemd/user/tts-daemon.service
 systemctl --user daemon-reload
 systemctl --user enable --now tts-daemon.service
 ```
 
-El servicio ejecuta `~/Code/linux/locutor/run-tts-daemon.sh`; ajusta esa ruta en
-`tts-daemon.service` si clonas el repo en otro sitio. `voz on/off` lo arranca y
-para (apagarlo libera la VRAM).
+El `sed` deja el `ExecStart` apuntando al clon real, así que da igual dónde lo
+hayas puesto (el fichero del repo trae `%h/Code/linux/locutor/...` como
+plantilla). `voz on/off` lo arranca y para — apagarlo libera la VRAM.
 
 ## Variables de entorno útiles
 
@@ -133,6 +180,8 @@ para (apagarlo libera la VRAM).
 | `HABLAR_SPEED`       | Velocidad (1.0 = normal)                            |
 | `HABLAR_TRANSCRIPTS` | Dir de transcripts del asistente para `voz say`     |
 | `LEER_CHUNK`         | Tamaño de trozo al leer documentos                  |
+| `LOCUTOR_F5_PY`      | Intérprete del venv F5 (def: `../f5/.venv-f5/bin/python`) |
+| `LOCUTOR_F5VOICES`   | Dir de perfiles de voz clonada (def: `../f5/models/f5voices`) |
 
 ## Proyectos relacionados
 
